@@ -32,17 +32,20 @@ RUN git clone --depth 1 https://github.com/RVC-Boss/GPT-SoVITS.git
 # requirements.txt 里的 torchaudio 检查到已安装就不会重复下载。
 WORKDIR /app/GPT-SoVITS
 RUN pip install --no-cache-dir -r extra-req.txt --no-deps || true
-# --no-build-isolation 让源码编译包直接用系统装好的 cmake/gcc
-RUN pip install --no-cache-dir --no-build-isolation -r requirements.txt
+# 不用 --no-build-isolation：pyopenjtalk 源码包的版本号是 0.0.0，
+# 加了它会触发 "inconsistent version" 错误。cmake/gcc 已系统级安装，
+# 构建隔离环境同样能调用到。
+RUN pip install --no-cache-dir -r requirements.txt
 
 # ---------- 下载预训练模型（含 v2ProPlus 的 sv/ 目录）----------
-RUN wget -q --show-progress \
+# --tries 自动重试，避免 ACR 构建服务偶发网络中断导致整次构建失败
+RUN wget --tries=20 --wait=5 --read-timeout=60 -q --show-progress \
       "https://hf-mirror.com/XXXXRT/GPT-SoVITS-Pretrained/resolve/main/pretrained_models.zip" \
       -O /tmp/pretrained_models.zip && \
     unzip -q -o /tmp/pretrained_models.zip -d /app/GPT-SoVITS && \
     rm -f /tmp/pretrained_models.zip
 
-RUN wget -q --show-progress \
+RUN wget --tries=20 --wait=5 --read-timeout=60 -q --show-progress \
       "https://hf-mirror.com/XXXXRT/GPT-SoVITS-Pretrained/resolve/main/G2PWModel.zip" \
       -O /tmp/G2PWModel.zip && \
     unzip -q -o /tmp/G2PWModel.zip -d /app/GPT-SoVITS/text && \
