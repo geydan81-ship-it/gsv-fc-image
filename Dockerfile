@@ -13,11 +13,13 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # ---------- 系统依赖 ----------
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3.10 python3.10-dev python3-pip \
-    git wget unzip ffmpeg libsox-dev libsndfile1 \
+    build-essential cmake pkg-config \
+    git wget unzip ffmpeg libsox-dev libsndfile1 libffi-dev libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 
 RUN ln -sf /usr/bin/python3.10 /usr/bin/python && \
-    ln -sf /usr/bin/pip3 /usr/bin/pip
+    ln -sf /usr/bin/pip3 /usr/bin/pip && \
+    python -m pip install --no-cache-dir --upgrade pip setuptools wheel Cython numpy
 
 # ---------- 下载最新版 GPT-SoVITS 代码 ----------
 WORKDIR /app
@@ -30,7 +32,9 @@ RUN pip install --no-cache-dir torch==2.5.1 torchaudio==2.5.1 \
 # ---------- 安装项目依赖 ----------
 WORKDIR /app/GPT-SoVITS
 RUN pip install --no-cache-dir -r extra-req.txt --no-deps || true
-RUN pip install --no-cache-dir -r requirements.txt
+# 用 --no-build-isolation 让源码编译包直接使用系统已装的 cmake/gcc，
+# 避免构建隔离环境里找不到 cmake（错误 FileNotFoundError: 'cmake'）
+RUN pip install --no-cache-dir --no-build-isolation -r requirements.txt
 
 # ---------- 下载预训练模型（含 v2ProPlus 的 sv/ 目录）----------
 # 用官方 install.sh 下载的模型包，只取模型部分（跳过 conda/torch 安装）
