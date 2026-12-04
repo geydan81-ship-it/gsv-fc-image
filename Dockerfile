@@ -1,105 +1,131 @@
 # ============================================================
-# GPT-SoVITS 最新版（main 分支，支持 v2ProPlus）容器镜像
-# 用于阿里云函数计算 FC 3.0 自定义镜像部署
-# 监听端口 9000（FC 默认 CAPort），绑定 0.0.0.0
+# GPT-SoVITS（main 分支 / 支持 v2ProPlus 732 词表 + 704 频谱）
+# 交付物：阿里云函数计算 FC 3.0 自定义镜像，监听 9000
 #
-# 底座：PyTorch 官方镜像，自带 torch 2.5.1 + torchaudio 2.5.1 +
-#       torchvision 0.20.1（Python 3.10）+ CUDA 12.4 + cuDNN 9。
-#       不再下载 908MB torch + 664MB cudnn + 一堆 nvidia-* 库，
-#       避免 ACR 构建服务 EOF。
+# 【为什么不再用 ACR 构建】
+#   ACR 国内构建机 git clone github.com 会 "Encountered end of file"，
+#   海外构建机又受个人版 30 分钟硬超时限制（pip 装完就超时）。
+#   现在改由 GitHub Actions 构建并推送 ACR：
+#     - 构建机本身就在 GitHub 机房，clone / PyPI / HuggingFace 都是内网级速度
+#     - Actions 单任务 6 小时上限，不再有 30 分钟天花板
+#     - 日志在 Actions 页面可整段下载，不用一页页翻
+#   工作流文件见 ci-build-image.yml（放到仓库 .github/workflows/build-image.yml）
 #
-# 本版针对前几次失败做的关键修正：
-#   1. 关掉所有进度条输出（wget --show-progress / pip progress-bar），
-#      否则一个 zip 就刷上万行日志，把真正的报错埋掉。
-#   2. 删除 requirements.txt 里的 --no-binary=opencc：
-#      它会强制 opencc 源码编译（CMake+C++，慢且易断），x86_64 有现成 wheel。
-#   3. 用阿里云 PyPI 镜像 + 重试，避免 pypi.org 断连。
-#   4. 锁定 torch 三件套版本，防止 requirements 里无版本的 torchaudio 顶掉 torch。
-#   5. setuptools<70 / Cython<3：setuptools 80+ 移除 pkg_resources，
-#      老包 setup.py 会报错；Cython 3 对 .pyx 语法更严格。
+# 底座 pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime：
+#   自带 torch 2.5.1 + torchaudio 2.5.1 + torchvision 0.20.1，
+#   CUDA 12.4 + cuDNN 9，Python 3.11（/opt/conda）。
+#   不再下载 2.5GB torch + 一堆 nvidia-* 轮子。
 # ============================================================
 FROM pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
+
+# 构建期可变参数：默认走 PyPI 官方源 + HuggingFace 官方源（GitHub Actions 上最快），
+# 若改回国内环境构建，用 --build-arg PIP_INDEX=... HF_PRIMARY=... 覆盖即可。
+ARG PIP_INDEX=https://pypi.org/simple
+ARG PIP_HOST=pypi.org
+ARG HF_PRIMARY=https://huggingface.co
+ARG HF_FALLBACK=https://hf-mirror.com
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PYTHONPATH=/app/GPT-SoVITS \
-    HF_ENDPOINT=https://hf-mirror.com \
-    PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ \
-    PIP_TRUSTED_HOST=mirrors.aliyun.com \
+    PIP_INDEX_URL=${PIP_INDEX} \
+    PIP_TRUSTED_HOST=${PIP_HOST} \
     PIP_DEFAULT_TIMEOUT=120 \
     PIP_RETRIES=10
 
-# ---------- 系统依赖（编译工具 + 音频库）----------
+# ---------- 系统依赖 ----------
+# build-essential + cmake + pkg-config：pyopenjtalk / jieba / mecab 需要现场编译
+# ffmpeg + libsndfile1 + libsox-dev：音频读写
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential cmake pkg-config \
-    git wget unzip ffmpeg libsox-dev libsndfile1 libffi-dev libssl-dev \
+      build-essential cmake pkg-config \
+      git wget curl unzip \
+      ffmpeg libsndfile1 libsox-dev libffi-dev libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 
-# ---------- 构建工具：锁定兼容版本 ----------
+# ---------- 构建工具：锁版本 ----------
+# setuptools 80+ 移除了 pkg_resources，老包 setup.py 会直接报错；
+# Cython 3 对 GPT-SoVITS 里的 .pyx 语法更严格；ninja 加速 cmake 构建。
 RUN python -m pip install --no-cache-dir --progress-bar off --upgrade pip wheel && \
-    python -m pip install --no-cache-dir --progress-bar off "setuptools<70" "Cython<3"
+    python -m pip install --no-cache-dir --progress-bar off \
+      "setuptools<70" "Cython<3" ninja
 
-# ---------- 自检：确认底座确实自带 torch / torchaudio ----------
-# 若基础镜像 tag 不含 torchaudio，这里会立刻失败，而不是等到装完才发现被顶掉。
-RUN python -c "import torch, torchaudio; print('BASE torch', torch.__version__, '| torchaudio', torchaudio.__version__)"
+# ---------- 自检底座 ----------
+# 若底座不含 torchaudio，这里立刻失败，而不是等装完才发现 torch 被顶掉。
+RUN python -c "import torch, torchaudio, sys; \
+    print('BASE python', sys.version.split()[0]); \
+    print('BASE torch', torch.__version__, '| torchaudio', torchaudio.__version__); \
+    print('BASE cuda', torch.version.cuda)"
 
-# ---------- 下载最新版 GPT-SoVITS 代码 ----------
+# ---------- 拉取最新版 GPT-SoVITS ----------
 WORKDIR /app
 RUN git clone --depth 1 https://github.com/RVC-Boss/GPT-SoVITS.git
 
 WORKDIR /app/GPT-SoVITS
 
-# ---------- 锁定 torch 三件套 ----------
-# requirements.txt 里 torchaudio 没有版本号，用 constraints 钉死，
-# 防止 pip 解析时把底座自带的 2.5.1 换成别的 torch。
+# ---------- 钉死 torch 三件套 ----------
+# requirements.txt 里 torchaudio 没版本号，不锁会被 pip 换成最新版，
+# 连带把 torch 换掉、重新下载几个 G。
 RUN printf 'torch==2.5.1\ntorchaudio==2.5.1\ntorchvision==0.20.1\n' > /tmp/constraints.txt
 
-# ---------- 安装项目依赖（已裁剪，必须塞进 ACR 30 分钟构建上限）----------
-# 背景：ACR 个人版构建硬超时 30 分钟，超时后构建服务直接断开，
-# 日志表现为 "error reading from server: EOF"，不是某个包编译失败。
-#
-# 原版 requirements 里有大量只服务于「训练 / ASR / WebUI」的包，
-# api_v2.py 的推理链完全不引用它们（已逐个核对 TTS.py / TextPreprocessor.py /
+# ---------- 安装依赖（已裁剪）----------
+# 只删推理链完全不引用的包（已逐个核对 TTS.py / TextPreprocessor.py /
 # tools/audio_sr.py 的 import）：
-#   funasr + modelscope 依赖树、ctranslate2、av、faster-whisper、
+#   funasr、modelscope（含巨大依赖树）、ctranslate2、av、faster-whisper、
 #   gradio、tensorboard、onnxruntime(-gpu)
-# 删掉后 pip 解析量和下载量大约减半，这是能塞进 30 分钟的关键。
-# 注意：peft / transformers / pytorch-lightning / torchmetrics 被 TTS.py
-# 直接 import，必须保留；韩语粤语包体积很小，保留以免 ImportError。
+# 必须保留：peft / transformers / pytorch-lightning / torchmetrics（TTS.py 直接 import）、
+#           韩语粤语包（体积小，避免 ImportError）
+# 同时删掉 requirements 首行的 --no-binary=opencc：那行会强制 opencc 源码编译
+# （CMake + C++，慢且易断），x86_64 上有现成 manylinux wheel。
 RUN sed -i '/^--no-binary/d' requirements.txt && \
     grep -viE '^(funasr|modelscope|ctranslate2|av|gradio|tensorboard|onnxruntime)' \
       requirements.txt > /tmp/req.txt && \
     echo "---- 裁剪后的依赖清单 ----" && cat /tmp/req.txt && \
     python -m pip install --no-cache-dir --progress-bar off \
-      -c /tmp/constraints.txt -r /tmp/req.txt
+      -c /tmp/constraints.txt -r /tmp/req.txt && \
+    rm -f /tmp/req.txt
 
-# ---------- 下载预训练模型（含 v2ProPlus 的 sv/ 目录）----------
-# 注意：不要用 --show-progress。ACR 会把每一行进度都记成一行日志，
-# 一个 zip 就能刷出上万行，把真正的报错埋掉，还拖慢构建。
-RUN wget --tries=20 --wait=5 --read-timeout=60 -q \
-      "https://hf-mirror.com/XXXXRT/GPT-SoVITS-Pretrained/resolve/main/pretrained_models.zip" \
-      -O /tmp/pretrained_models.zip && \
-    unzip -q -o /tmp/pretrained_models.zip -d /app/GPT-SoVITS && \
-    rm -f /tmp/pretrained_models.zip
+# ---------- 下载预训练模型 ----------
+# 注意：绝不能加 wget 的 --show-progress。ACR/CI 会把每一行进度记成一条日志，
+# 一个 zip 就刷上万行，把真正的报错埋掉。
+# 这里做「官方源 → 国内镜像」双通道：官方源失败自动退回 hf-mirror。
+RUN set -eu; \
+    dl() { \
+      p="$1"; o="$2"; \
+      for b in "$HF_PRIMARY" "$HF_FALLBACK"; do \
+        rm -f "$o"; \
+        if wget -q --tries=3 --timeout=60 -O "$o" "$b/$p" && [ -s "$o" ]; then \
+          echo "[download ok] $b/$p"; return 0; \
+        fi; \
+        echo "[download retry] $b/$p"; \
+      done; \
+      echo "[download FAILED] $p" >&2; return 1; \
+    }; \
+    PT="XXXXRT/GPT-SoVITS-Pretrained/resolve/main"; \
+    dl "$PT/pretrained_models.zip" /tmp/pm.zip; \
+    unzip -q -o /tmp/pm.zip -d /app/GPT-SoVITS; rm -f /tmp/pm.zip; \
+    dl "$PT/G2PWModel.zip" /tmp/g2.zip; \
+    unzip -q -o /tmp/g2.zip -d /app/GPT-SoVITS/text; rm -f /tmp/g2.zip; \
+    NLTK="$(python -c 'import sys;print(sys.prefix)')"; \
+    dl "$PT/nltk_data.zip" /tmp/nltk.zip; \
+    unzip -q -o /tmp/nltk.zip -d "$NLTK"; rm -f /tmp/nltk.zip; \
+    OJ="$(python -c 'import os,pyopenjtalk;print(os.path.dirname(pyopenjtalk.__file__))')"; \
+    dl "$PT/open_jtalk_dic_utf_8-1.11.tar.gz" /tmp/oj.tar.gz; \
+    tar -xzf /tmp/oj.tar.gz -C "$OJ"; rm -f /tmp/oj.tar.gz; \
+    echo "---- 模型目录 ----" && ls -1 pretrained_models || true
 
-RUN wget --tries=20 --wait=5 --read-timeout=60 -q \
-      "https://hf-mirror.com/XXXXRT/GPT-SoVITS-Pretrained/resolve/main/G2PWModel.zip" \
-      -O /tmp/G2PWModel.zip && \
-    unzip -q -o /tmp/G2PWModel.zip -d /app/GPT-SoVITS/text && \
-    rm -f /tmp/G2PWModel.zip
-
-# NLTK + openjtalk 词典（中文/日文文本前端需要）
-RUN wget -q "https://hf-mirror.com/XXXXRT/GPT-SoVITS-Pretrained/resolve/main/nltk_data.zip" -O /tmp/nltk_data.zip && \
-    unzip -q -o /tmp/nltk_data.zip -d "$(python -c 'import sys;print(sys.prefix)')" && \
-    rm -f /tmp/nltk_data.zip && \
-    wget -q "https://hf-mirror.com/XXXXRT/GPT-SoVITS-Pretrained/resolve/main/open_jtalk_dic_utf_8-1.11.tar.gz" -O /tmp/oj.tar.gz && \
-    tar -xzf /tmp/oj.tar.gz -C "$(python -c 'import os,pyopenjtalk;print(os.path.dirname(pyopenjtalk.__file__))')" && \
-    rm -f /tmp/oj.tar.gz
-
-# ---------- 启动脚本：FC 要求监听 9000，绑定 0.0.0.0 ----------
-COPY start.sh /app/start.sh
+# ---------- FC 适配补丁（构建期就应用，失败立刻暴露）----------
+# patch_api.py 做的事：
+#   1. 加 GET / 健康检查（必须插在阻塞的 if __name__ == "__main__" 之前）
+#   2. /tts 支持请求级 gpt_weights_path / sovits_weights_path
+#      （FC 多实例无状态，权重切换不能依赖全局状态）
+#   3. 权重方法名用上游真实的 init_t2s_weights / init_vits_weights
 COPY patch_api.py /app/patch_api.py
-RUN chmod +x /app/start.sh
+COPY start.sh /app/start.sh
+RUN chmod +x /app/start.sh && \
+    python /app/patch_api.py && \
+    grep -c "__FC_PATCH__" api_v2.py && \
+    python -m py_compile api_v2.py && \
+    echo "---- 补丁应用成功，语法校验通过 ----"
 
 WORKDIR /app/GPT-SoVITS
 ENTRYPOINT ["/app/start.sh"]
