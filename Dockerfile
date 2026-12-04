@@ -54,17 +54,24 @@ WORKDIR /app/GPT-SoVITS
 # 防止 pip 解析时把底座自带的 2.5.1 换成别的 torch。
 RUN printf 'torch==2.5.1\ntorchaudio==2.5.1\ntorchvision==0.20.1\n' > /tmp/constraints.txt
 
-# faster-whisper 单独装，不拖它的依赖（其余依赖 requirements 里都有）
-RUN python -m pip install --no-cache-dir --progress-bar off \
-    -c /tmp/constraints.txt -r extra-req.txt --no-deps || true
-
-# ---------- 安装项目依赖 ----------
-# 删掉 --no-binary=opencc，强制走 manylinux wheel。
-# 不用 --no-build-isolation：pyopenjtalk 源码包版本号是 0.0.0，
-# 加了会触发 inconsistent version 错误。
+# ---------- 安装项目依赖（已裁剪，必须塞进 ACR 30 分钟构建上限）----------
+# 背景：ACR 个人版构建硬超时 30 分钟，超时后构建服务直接断开，
+# 日志表现为 "error reading from server: EOF"，不是某个包编译失败。
+#
+# 原版 requirements 里有大量只服务于「训练 / ASR / WebUI」的包，
+# api_v2.py 的推理链完全不引用它们（已逐个核对 TTS.py / TextPreprocessor.py /
+# tools/audio_sr.py 的 import）：
+#   funasr + modelscope 依赖树、ctranslate2、av、faster-whisper、
+#   gradio、tensorboard、onnxruntime(-gpu)
+# 删掉后 pip 解析量和下载量大约减半，这是能塞进 30 分钟的关键。
+# 注意：peft / transformers / pytorch-lightning / torchmetrics 被 TTS.py
+# 直接 import，必须保留；韩语粤语包体积很小，保留以免 ImportError。
 RUN sed -i '/^--no-binary/d' requirements.txt && \
+    grep -viE '^(funasr|modelscope|ctranslate2|av|gradio|tensorboard|onnxruntime)' \
+      requirements.txt > /tmp/req.txt && \
+    echo "---- 裁剪后的依赖清单 ----" && cat /tmp/req.txt && \
     python -m pip install --no-cache-dir --progress-bar off \
-    -c /tmp/constraints.txt -r requirements.txt
+      -c /tmp/constraints.txt -r /tmp/req.txt
 
 # ---------- 下载预训练模型（含 v2ProPlus 的 sv/ 目录）----------
 # 注意：不要用 --show-progress。ACR 会把每一行进度都记成一行日志，
