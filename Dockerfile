@@ -2,42 +2,40 @@
 # GPT-SoVITS 最新版（main 分支，支持 v2ProPlus）容器镜像
 # 用于阿里云函数计算 FC 3.0 自定义镜像部署
 # 监听端口 9000（FC 默认 CAPort），绑定 0.0.0.0
+#
+# 关键：用 PyTorch 官方镜像做底座，自带 torch 2.5.1 + CUDA 12.4 + cuDNN 9，
+# 不再下载 908MB torch + 664MB cudnn + 一堆 nvidia-* 库（共约 3-4GB），
+# 大幅缩短构建时间、降低 ACR 构建服务 EOF 的概率。
 # ============================================================
-FROM nvidia/cuda:12.4.1-cudnn-runtime-ubuntu22.04
+FROM pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     HF_ENDPOINT=https://hf-mirror.com \
     PYTHONPATH=/app/GPT-SoVITS
 
-# ---------- 系统依赖 ----------
+# ---------- 系统依赖（编译工具 + 音频库）----------
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    python3.10 python3.10-dev python3-pip \
     build-essential cmake pkg-config \
     git wget unzip ffmpeg libsox-dev libsndfile1 libffi-dev libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 
-RUN ln -sf /usr/bin/python3.10 /usr/bin/python && \
-    ln -sf /usr/bin/pip3 /usr/bin/pip && \
-    python -m pip install --no-cache-dir --upgrade pip setuptools wheel Cython numpy
+# ---------- 升级构建工具 ----------
+RUN python -m pip install --no-cache-dir --upgrade pip setuptools wheel Cython
 
 # ---------- 下载最新版 GPT-SoVITS 代码 ----------
 WORKDIR /app
 RUN git clone --depth 1 https://github.com/RVC-Boss/GPT-SoVITS.git
 
-# ---------- 安装 PyTorch（CUDA 12.4）----------
-RUN pip install --no-cache-dir torch==2.5.1 torchaudio==2.5.1 \
-    --index-url https://download.pytorch.org/whl/cu124
-
 # ---------- 安装项目依赖 ----------
+# 不再单独安装 torch/torchaudio：官方 PyTorch 镜像已自带且版本匹配。
+# requirements.txt 里的 torchaudio 检查到已安装就不会重复下载。
 WORKDIR /app/GPT-SoVITS
 RUN pip install --no-cache-dir -r extra-req.txt --no-deps || true
-# 用 --no-build-isolation 让源码编译包直接使用系统已装的 cmake/gcc，
-# 避免构建隔离环境里找不到 cmake（错误 FileNotFoundError: 'cmake'）
+# --no-build-isolation 让源码编译包直接用系统装好的 cmake/gcc
 RUN pip install --no-cache-dir --no-build-isolation -r requirements.txt
 
 # ---------- 下载预训练模型（含 v2ProPlus 的 sv/ 目录）----------
-# 用官方 install.sh 下载的模型包，只取模型部分（跳过 conda/torch 安装）
 RUN wget -q --show-progress \
       "https://hf-mirror.com/XXXXRT/GPT-SoVITS-Pretrained/resolve/main/pretrained_models.zip" \
       -O /tmp/pretrained_models.zip && \
