@@ -66,11 +66,21 @@ jobs:
       - name: Build and push
         id: build
         uses: docker/build-push-action@v6
+        env:
+          # 双保险：即使上面的 provenance/sbom 参数哪天失效，也强制不生成 attestation
+          BUILDX_NO_DEFAULT_ATTESTATIONS: "1"
         with:
           context: ${{ steps.ctx.outputs.dir }}
           file: ${{ steps.ctx.outputs.dir }}/Dockerfile
           platforms: linux/amd64
           push: true
+          # 【必须关闭】阿里云 ACR 个人版不支持 OCI 1.1 的 attestation 清单。
+          # buildx 默认会附带 provenance（构建溯源证明），它用 OCI Artifact 承载，
+          # 其 config 是 application/vnd.oci.empty.v1+json，ACR 直接拒收，报：
+          #   denied: unknown manifest class for application/vnd.oci.empty.v1+json
+          # 现象极具迷惑性：镜像层全部推送成功，只在最后写 manifest 那一下失败。
+          provenance: false
+          sbom: false
           tags: |
             ${{ env.REGISTRY }}/${{ env.IMAGE }}:latest
             ${{ env.REGISTRY }}/${{ env.IMAGE }}:${{ github.run_number }}
