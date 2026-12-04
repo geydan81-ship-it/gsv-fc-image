@@ -1,0 +1,86 @@
+# ============================================================
+# 在 GitHub Actions 上构建 GPT-SoVITS v2ProPlus 镜像并推送到阿里云 ACR
+#
+# 用法：把本文件放到 GitHub 仓库的  .github/workflows/build-image.yml
+#      （注意路径就是这个，不要放在 gsv_server/ 下面）
+#
+# 需要先加两个仓库 Secret（Settings → Secrets and variables → Actions → New repository secret）：
+#   ACR_USERNAME = ACR 控制台「访问凭证」页面显示的用户名
+#   ACR_PASSWORD = 该页面设置的「固定密码」
+#
+# 触发方式：Actions 页面点 "Run workflow"，或往 main 分支提交 gsv_server/ 下的文件
+# ============================================================
+name: build-gsv-image
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'gsv_server/**'
+      - '.github/workflows/build-image.yml'
+
+env:
+  REGISTRY: crpi-vzuhwcn03kgvzsyw.cn-hangzhou.personal.cr.aliyuncs.com
+  IMAGE: geydan81/gsv-v2proplus
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # GitHub 免费 runner 只有约 14GB 可用磁盘，而这个镜像解压后约 12-13GB。
+      # 先删掉 runner 上用不到的大件（.NET / Android SDK / GHC / CodeQL 等），能腾出 25GB 以上。
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
+                      /usr/share/swift /usr/lib/jvm /usr/local/lib/node_modules
+          sudo docker image prune --all --force || true
+          df -h /
+
+      # 兼容两种仓库布局：gsv_server/Dockerfile（当前）或 Dockerfile 直接在根目录
+      - name: Detect build context
+        id: ctx
+        run: |
+          if [ -f gsv_server/Dockerfile ]; then
+            echo "dir=gsv_server" >> "$GITHUB_OUTPUT"
+          else
+            echo "dir=." >> "$GITHUB_OUTPUT"
+          fi
+          echo "build context = $(cat "$GITHUB_OUTPUT")"
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to ACR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.ACR_USERNAME }}
+          password: ${{ secrets.ACR_PASSWORD }}
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ steps.ctx.outputs.dir }}
+          file: ${{ steps.ctx.outputs.dir }}/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE }}:latest
+            ${{ env.REGISTRY }}/${{ env.IMAGE }}:${{ github.run_number }}
+          # 用 GitHub 自带缓存，改一行重建时不必从 pip 装起
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Summary
+        run: |
+          echo "镜像已推送：" 
+          echo "  ${{ env.REGISTRY }}/${{ env.IMAGE }}:latest"
+          echo "  ${{ env.REGISTRY }}/${{ env.IMAGE }}:${{ github.run_number }}"
+          echo "digest: ${{ steps.build.outputs.digest }}"
