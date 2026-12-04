@@ -3,16 +3,31 @@
 # 用于阿里云函数计算 FC 3.0 自定义镜像部署
 # 监听端口 9000（FC 默认 CAPort），绑定 0.0.0.0
 #
-# 关键：用 PyTorch 官方镜像做底座，自带 torch 2.5.1 + CUDA 12.4 + cuDNN 9，
-# 不再下载 908MB torch + 664MB cudnn + 一堆 nvidia-* 库（共约 3-4GB），
-# 大幅缩短构建时间、降低 ACR 构建服务 EOF 的概率。
+# 底座：PyTorch 官方镜像，自带 torch 2.5.1 + torchaudio 2.5.1 +
+#       torchvision 0.20.1（Python 3.10）+ CUDA 12.4 + cuDNN 9。
+#       不再下载 908MB torch + 664MB cudnn + 一堆 nvidia-* 库，
+#       避免 ACR 构建服务 EOF。
+#
+# 本版针对前几次失败做的关键修正：
+#   1. 关掉所有进度条输出（wget --show-progress / pip progress-bar），
+#      否则一个 zip 就刷上万行日志，把真正的报错埋掉。
+#   2. 删除 requirements.txt 里的 --no-binary=opencc：
+#      它会强制 opencc 源码编译（CMake+C++，慢且易断），x86_64 有现成 wheel。
+#   3. 用阿里云 PyPI 镜像 + 重试，避免 pypi.org 断连。
+#   4. 锁定 torch 三件套版本，防止 requirements 里无版本的 torchaudio 顶掉 torch。
+#   5. setuptools<70 / Cython<3：setuptools 80+ 移除 pkg_resources，
+#      老包 setup.py 会报错；Cython 3 对 .pyx 语法更严格。
 # ============================================================
 FROM pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app/GPT-SoVITS \
     HF_ENDPOINT=https://hf-mirror.com \
-    PYTHONPATH=/app/GPT-SoVITS
+    PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ \
+    PIP_TRUSTED_HOST=mirrors.aliyun.com \
+    PIP_DEFAULT_TIMEOUT=120 \
+    PIP_RETRIES=10
 
 # ---------- 系统依赖（编译工具 + 音频库）----------
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -20,32 +35,47 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     git wget unzip ffmpeg libsox-dev libsndfile1 libffi-dev libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 
-# ---------- 升级构建工具 ----------
-RUN python -m pip install --no-cache-dir --upgrade pip setuptools wheel Cython
+# ---------- 构建工具：锁定兼容版本 ----------
+RUN python -m pip install --no-cache-dir --progress-bar off --upgrade pip wheel && \
+    python -m pip install --no-cache-dir --progress-bar off "setuptools<70" "Cython<3"
+
+# ---------- 自检：确认底座确实自带 torch / torchaudio ----------
+# 若基础镜像 tag 不含 torchaudio，这里会立刻失败，而不是等到装完才发现被顶掉。
+RUN python -c "import torch, torchaudio; print('BASE torch', torch.__version__, '| torchaudio', torchaudio.__version__)"
 
 # ---------- 下载最新版 GPT-SoVITS 代码 ----------
 WORKDIR /app
 RUN git clone --depth 1 https://github.com/RVC-Boss/GPT-SoVITS.git
 
-# ---------- 安装项目依赖 ----------
-# 不再单独安装 torch/torchaudio：官方 PyTorch 镜像已自带且版本匹配。
-# requirements.txt 里的 torchaudio 检查到已安装就不会重复下载。
 WORKDIR /app/GPT-SoVITS
-RUN pip install --no-cache-dir -r extra-req.txt --no-deps || true
-# 不用 --no-build-isolation：pyopenjtalk 源码包的版本号是 0.0.0，
-# 加了它会触发 "inconsistent version" 错误。cmake/gcc 已系统级安装，
-# 构建隔离环境同样能调用到。
-RUN pip install --no-cache-dir -r requirements.txt
+
+# ---------- 锁定 torch 三件套 ----------
+# requirements.txt 里 torchaudio 没有版本号，用 constraints 钉死，
+# 防止 pip 解析时把底座自带的 2.5.1 换成别的 torch。
+RUN printf 'torch==2.5.1\ntorchaudio==2.5.1\ntorchvision==0.20.1\n' > /tmp/constraints.txt
+
+# faster-whisper 单独装，不拖它的依赖（其余依赖 requirements 里都有）
+RUN python -m pip install --no-cache-dir --progress-bar off \
+    -c /tmp/constraints.txt -r extra-req.txt --no-deps || true
+
+# ---------- 安装项目依赖 ----------
+# 删掉 --no-binary=opencc，强制走 manylinux wheel。
+# 不用 --no-build-isolation：pyopenjtalk 源码包版本号是 0.0.0，
+# 加了会触发 inconsistent version 错误。
+RUN sed -i '/^--no-binary/d' requirements.txt && \
+    python -m pip install --no-cache-dir --progress-bar off \
+    -c /tmp/constraints.txt -r requirements.txt
 
 # ---------- 下载预训练模型（含 v2ProPlus 的 sv/ 目录）----------
-# --tries 自动重试，避免 ACR 构建服务偶发网络中断导致整次构建失败
-RUN wget --tries=20 --wait=5 --read-timeout=60 -q --show-progress \
+# 注意：不要用 --show-progress。ACR 会把每一行进度都记成一行日志，
+# 一个 zip 就能刷出上万行，把真正的报错埋掉，还拖慢构建。
+RUN wget --tries=20 --wait=5 --read-timeout=60 -q \
       "https://hf-mirror.com/XXXXRT/GPT-SoVITS-Pretrained/resolve/main/pretrained_models.zip" \
       -O /tmp/pretrained_models.zip && \
     unzip -q -o /tmp/pretrained_models.zip -d /app/GPT-SoVITS && \
     rm -f /tmp/pretrained_models.zip
 
-RUN wget --tries=20 --wait=5 --read-timeout=60 -q --show-progress \
+RUN wget --tries=20 --wait=5 --read-timeout=60 -q \
       "https://hf-mirror.com/XXXXRT/GPT-SoVITS-Pretrained/resolve/main/G2PWModel.zip" \
       -O /tmp/G2PWModel.zip && \
     unzip -q -o /tmp/G2PWModel.zip -d /app/GPT-SoVITS/text && \
