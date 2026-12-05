@@ -122,15 +122,19 @@ RUN set -eu; \
 
 # ---------- 导入自检（构建期拦住「构建成功但一启动就崩」）----------
 # 之前踩过：镜像构建成功、FC 冷启动才报 ModuleNotFoundError: matplotlib。
-# 这里在构建阶段就把 TTS 的完整 import 链跑一遍（正是 api_v2.py 第 154 行
-# 触发崩溃的那条），缺包立刻失败，不用等 20 分钟构建 + 部署 + 冷启动。
-# 注意：不要 import api_v2 —— 它在模块层就会 TTS_Config/TTS 初始化，属于运行期行为。
-RUN cd /app/GPT-SoVITS && python -c "\
-import GPT_SoVITS.TTS_infer_pack.TTS as _t; \
-import GPT_SoVITS.text.cleaner as _c; \
-from AR.models.t2s_lightning_module import Text2SemanticLightningModule as _m; \
-import matplotlib; \
-print('IMPORT OK  TTS / cleaner / t2s 全部可导入，matplotlib', matplotlib.__version__)"
+# 这里在构建阶段就把 TTS 的完整 import 链跑一遍，缺包立刻失败。
+#
+# 【必须和 api_v2.py 的运行期 sys.path 一致】
+# api_v2.py 在导入前执行：
+#     now_dir = os.getcwd()
+#     sys.path.append(now_dir)
+#     sys.path.append(now_dir + "/GPT_SoVITS")
+# 因为 TTS.py 里 `from AR.xxx import`、cleaner.py 里 `from text import xxx`
+# 都依赖 /app/GPT-SoVITS/GPT_SoVITS 这个目录在 sys.path 上（AR / module /
+# BigVGAN / text 都在它下面，而不是仓库根目录）。
+# 少加第二条路径 → 自检会误报 "No module named 'AR'"，那是假警报。
+# 另外不要 import api_v2 做自检：它在模块层就会 TTS_Config/TTS 初始化。
+RUN cd /app/GPT-SoVITS && python -c "import os,sys; now=os.getcwd(); sys.path.append(now); sys.path.append(now+'/GPT_SoVITS'); import GPT_SoVITS.TTS_infer_pack.TTS as _t; import GPT_SoVITS.text.cleaner as _c; import matplotlib; print('IMPORT OK  TTS / cleaner 可导入，matplotlib', matplotlib.__version__)"
 
 # ---------- FC 适配补丁（构建期就应用，失败立刻暴露）----------
 # patch_api.py 做的事：
