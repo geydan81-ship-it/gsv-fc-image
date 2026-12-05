@@ -87,6 +87,14 @@ RUN printf 'torch==2.5.1\ntorchaudio==2.5.1\ntorchvision==0.20.1\ntransformers==
 # matplotlib 必须显式装回来：上游 requirements 里没有它，之前是作为 gradio /
 # funasr 的传递依赖顺带装上的。AR/modules/lr_schedulers.py 顶层 `from matplotlib
 # import pyplot`，缺了它容器启动即 ModuleNotFoundError: No module named 'matplotlib'。
+#
+# resampy 同理必须显式装：TTS_infer_pack/TTS.py 的 _resampy_gpu_filter() 里是
+# **函数内懒加载** `import resampy`，只在该 (sr0,sr1) 首次出现、且真的走到
+# _set_prompt_semantic（即第一次朗读、设置参考音频）时才执行。
+# 上游 requirements.txt 里没有 resampy（librosa 0.10 起不再依赖它），
+# 后果就是：服务能起、默认权重能加载、/tts 一调就
+#   400 {"Exception":"No module named 'resampy'"}
+# 必须装。
 RUN sed -i '/^--no-binary/d' requirements.txt && \
     grep -viE '^(funasr|modelscope|ctranslate2|av|gradio|tensorboard|onnxruntime)' \
       requirements.txt > /tmp/req.txt && \
@@ -94,7 +102,7 @@ RUN sed -i '/^--no-binary/d' requirements.txt && \
     python -m pip install --no-cache-dir --progress-bar off \
       -c /tmp/constraints.txt -r /tmp/req.txt && \
     python -m pip install --no-cache-dir --progress-bar off \
-      -c /tmp/constraints.txt matplotlib && \
+      -c /tmp/constraints.txt matplotlib resampy==0.4.3 && \
     rm -f /tmp/req.txt
 
 # ---------- 下载预训练模型 ----------
@@ -149,6 +157,49 @@ RUN cd /app/GPT-SoVITS && python -c "import os,sys; now=os.getcwd(); sys.path.ap
     test -d "GPT_SoVITS/pretrained_models/chinese-roberta-wwm-ext-large" && \
     echo "DEFAULT WEIGHTS OK  默认权重路径齐全" && \
     python -c "import transformers; v=transformers.__version__; assert v.startswith('4.51.'), ('transformers 版本错误: '+v); print('TRANSFORMERS OK', v)"
+
+# ---------- 首次朗读路径自检（构建期拦住「能起服务但一朗读就 400」）----------
+# 上一次部署的真实故障：容器起来了、权重加载了、/tts 返回
+#   400 {"Exception":"No module named 'resampy'"}
+# 原因是这些依赖都在**运行期第一次朗读**才被 import / 才读模型文件，
+# 光 import 一遍模块根本发现不了。这里把第一次朗读会碰到的三件事真跑一遍：
+#   1. resampy 滤波器表（_resampy_gpu_filter 懒加载）
+#   2. 中/日/英三语 G2P 真转一遍：
+#        中文要 G2PWModel + jieba_fast + pypinyin + wordsegment
+#        日文要 open_jtalk 词典（上面 tar 解到 pyopenjtalk 目录里的那个）
+#        英文要 nltk_data（上面解到 sys.prefix 的那个）
+#   3. LangSegmenter（text_lang 传 zh/ja 时走 else 分支 → 语种检测）
+# 任何一步缺东西，构建直接失败，不会再拖到部署后才暴露。
+RUN cd /app/GPT-SoVITS && python - <<'PY'
+import os, sys
+now = os.getcwd()
+sys.path.append(now)
+sys.path.append(now + "/GPT_SoVITS")
+
+# 1) resampy
+import resampy
+win, prec, rolloff = resampy.filters.get_filter("kaiser_best")
+print("RESAMPY OK", resampy.__version__, "filter len", len(win))
+
+# 2) 三语 G2P
+from text.cleaner import clean_text
+cases = [
+    ("zh", "你好，今天也要一起练习。"),
+    ("ja", "こんにちは、今日も一緒に練習しましょう。"),
+    ("en", "Hello, let us practise together today."),
+]
+for lang, txt in cases:
+    phones, word2ph, norm = clean_text(txt, lang, "v2")
+    assert len(phones) > 0, ("空音素", lang)
+    assert norm.strip(), ("空归一化文本", lang)
+    print("TEXT OK", lang, "phones", len(phones), "w2p", len(word2ph), "|", norm)
+
+# 3) 语种检测（LangSegmenter 的真依赖）
+from text.LangSegmenter import LangSegmenter
+segs = LangSegmenter.getTexts("你好，hello。")
+assert segs, "LangSegmenter 返回空"
+print("SEG OK", segs)
+PY
 
 # ---------- FC 适配补丁（构建期就应用，失败立刻暴露）----------
 # patch_api.py 做的事：
