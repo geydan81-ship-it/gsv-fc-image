@@ -63,10 +63,16 @@ RUN git clone --depth 1 https://github.com/RVC-Boss/GPT-SoVITS.git
 
 WORKDIR /app/GPT-SoVITS
 
-# ---------- 钉死 torch 三件套 ----------
+# ---------- 钉死 torch 三件套 + transformers ----------
 # requirements.txt 里 torchaudio 没版本号，不锁会被 pip 换成最新版，
 # 连带把 torch 换掉、重新下载几个 G。
-RUN printf 'torch==2.5.1\ntorchaudio==2.5.1\ntorchvision==0.20.1\n' > /tmp/constraints.txt
+#
+# transformers 必须钉 4.51.3：底座 torch 是 2.5.1，而 transformers 4.52.4 起
+# 引入 CVE-2025-32434 的强制检查，加载 BERT 时会抛
+#   ValueError: ... require users to upgrade torch to at least v2.6
+# 导致容器启动即崩。4.51.3 无此检查，且在上游 requirements 的 >=4.51 范围内，
+# peft 0.17.1 也兼容（无最低版本要求），有 py3-none-any wheel。
+RUN printf 'torch==2.5.1\ntorchaudio==2.5.1\ntorchvision==0.20.1\ntransformers==4.51.3\n' > /tmp/constraints.txt
 
 # ---------- 安装依赖（已裁剪）----------
 # 只删推理链完全不引用的包（已逐个核对 TTS.py / TextPreprocessor.py /
@@ -141,7 +147,8 @@ RUN cd /app/GPT-SoVITS && python -c "import os,sys; now=os.getcwd(); sys.path.ap
     test -f "GPT_SoVITS/pretrained_models/gsv-v2final-pretrained/s1bert25hz-5kh-longer-epoch=12-step=369668.ckpt" && \
     test -f "GPT_SoVITS/pretrained_models/gsv-v2final-pretrained/s2G2333k.pth" && \
     test -d "GPT_SoVITS/pretrained_models/chinese-roberta-wwm-ext-large" && \
-    echo "DEFAULT WEIGHTS OK  默认权重路径齐全"
+    echo "DEFAULT WEIGHTS OK  默认权重路径齐全" && \
+    python -c "import transformers; v=transformers.__version__; assert v.startswith('4.51.'), ('transformers 版本错误: '+v); print('TRANSFORMERS OK', v)"
 
 # ---------- FC 适配补丁（构建期就应用，失败立刻暴露）----------
 # patch_api.py 做的事：
