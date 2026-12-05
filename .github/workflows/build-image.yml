@@ -16,7 +16,12 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
+    # 注意：本仓库的 Dockerfile/patch_api.py/start.sh 就在**根目录**，
+    # 不在 gsv_server/ 下。只写 'gsv_server/**' 会导致「改了 Dockerfile 却不触发构建」。
     paths:
+      - 'Dockerfile'
+      - 'patch_api.py'
+      - 'start.sh'
       - 'gsv_server/**'
       - '.github/workflows/build-image.yml'
 
