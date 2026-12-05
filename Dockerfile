@@ -78,11 +78,15 @@ RUN printf 'torch==2.5.1\ntorchaudio==2.5.1\ntorchvision==0.20.1\ntransformers==
 # 只删推理链完全不引用的包（已逐个核对 TTS.py / TextPreprocessor.py /
 # tools/audio_sr.py 的 import）：
 #   funasr、modelscope（含巨大依赖树）、ctranslate2、av、faster-whisper、
-#   gradio、tensorboard、onnxruntime(-gpu)
+#   gradio、tensorboard、onnxruntime-**gpu**
 # 必须保留：peft / transformers / pytorch-lightning / torchmetrics（TTS.py 直接 import）、
 #           韩语粤语包（体积小，避免 ImportError）
 # 同时删掉 requirements 首行的 --no-binary=opencc：那行会强制 opencc 源码编译
 # （CMake + C++，慢且易断），x86_64 上有现成 manylinux wheel。
+#
+# 注意 onnxruntime 不能真的删掉：requirements 里写的是 onnxruntime-**gpu**（体积大），
+# 但中文多音字 G2PW 走 text/g2pw/onnx_api.py，那个文件顶部直接 `import onnxruntime`，
+# 只做 CPU 推理。所以下面显式装 CPU 版 onnxruntime（十几 MB），而不是 GPU 版。
 #
 # matplotlib 必须显式装回来：上游 requirements 里没有它，之前是作为 gradio /
 # funasr 的传递依赖顺带装上的。AR/modules/lr_schedulers.py 顶层 `from matplotlib
@@ -102,7 +106,7 @@ RUN sed -i '/^--no-binary/d' requirements.txt && \
     python -m pip install --no-cache-dir --progress-bar off \
       -c /tmp/constraints.txt -r /tmp/req.txt && \
     python -m pip install --no-cache-dir --progress-bar off \
-      -c /tmp/constraints.txt matplotlib resampy==0.4.3 && \
+      -c /tmp/constraints.txt matplotlib resampy==0.4.3 onnxruntime && \
     rm -f /tmp/req.txt
 
 # ---------- 下载预训练模型 ----------
@@ -159,46 +163,71 @@ RUN cd /app/GPT-SoVITS && python -c "import os,sys; now=os.getcwd(); sys.path.ap
     python -c "import transformers; v=transformers.__version__; assert v.startswith('4.51.'), ('transformers 版本错误: '+v); print('TRANSFORMERS OK', v)"
 
 # ---------- 首次朗读路径自检（构建期拦住「能起服务但一朗读就 400」）----------
-# 上一次部署的真实故障：容器起来了、权重加载了、/tts 返回
-#   400 {"Exception":"No module named 'resampy'"}
-# 原因是这些依赖都在**运行期第一次朗读**才被 import / 才读模型文件，
-# 光 import 一遍模块根本发现不了。这里把第一次朗读会碰到的三件事真跑一遍：
+# 真实故障（两次）：
+#   400 {"Exception":"No module named 'resampy'"}        ← 英文/日文参考音频要它
+#   ModuleNotFoundError: No module named 'onnxruntime'   ← 中文多音字 G2PW 要它
+# 共同点：这些依赖都在**运行期第一次朗读**才被 import / 才读模型文件，
+# 光 import 一遍模块根本发现不了。所以这里把第一次朗读会碰到的东西真跑一遍。
+# 【关键】每项独立 try/except，一次构建就能看到所有缺的包，不用一项一项试。
 #   1. resampy 滤波器表（_resampy_gpu_filter 懒加载）
-#   2. 中/日/英三语 G2P 真转一遍：
-#        中文要 G2PWModel + jieba_fast + pypinyin + wordsegment
+#   2. onnxruntime（text/g2pw/onnx_api.py 顶部 import）
+#   3. 中/日/英三语 G2P 真转一遍：
+#        中文要 G2PWModel + onnxruntime + jieba_fast + pypinyin + wordsegment
 #        日文要 open_jtalk 词典（上面 tar 解到 pyopenjtalk 目录里的那个）
 #        英文要 nltk_data（上面解到 sys.prefix 的那个）
-#   3. LangSegmenter（text_lang 传 zh/ja 时走 else 分支 → 语种检测）
-# 任何一步缺东西，构建直接失败，不会再拖到部署后才暴露。
+#   4. LangSegmenter（text_lang 传 zh/ja 时走 else 分支 → fast_langdetect 语种检测，
+#      模型会缓存到 pretrained_models/fast_langdetect，构建期就落进镜像）
 RUN cd /app/GPT-SoVITS && python - <<'PY'
-import os, sys
+import os, sys, traceback
 now = os.getcwd()
 sys.path.append(now)
 sys.path.append(now + "/GPT_SoVITS")
 
-# 1) resampy
-import resampy
-win, prec, rolloff = resampy.filters.get_filter("kaiser_best")
-print("RESAMPY OK", resampy.__version__, "filter len", len(win))
+fails = []
 
-# 2) 三语 G2P
-from text.cleaner import clean_text
-cases = [
-    ("zh", "你好，今天也要一起练习。"),
-    ("ja", "こんにちは、今日も一緒に練習しましょう。"),
-    ("en", "Hello, let us practise together today."),
-]
-for lang, txt in cases:
-    phones, word2ph, norm = clean_text(txt, lang, "v2")
-    assert len(phones) > 0, ("空音素", lang)
-    assert norm.strip(), ("空归一化文本", lang)
-    print("TEXT OK", lang, "phones", len(phones), "w2p", len(word2ph), "|", norm)
+def run(name, fn):
+    try:
+        fn()
+        print("CHECK OK   " + name)
+    except Exception as exc:
+        traceback.print_exc()
+        fails.append(name + " -> " + repr(exc))
+        print("CHECK FAIL " + name)
 
-# 3) 语种检测（LangSegmenter 的真依赖）
-from text.LangSegmenter import LangSegmenter
-segs = LangSegmenter.getTexts("你好，hello。")
-assert segs, "LangSegmenter 返回空"
-print("SEG OK", segs)
+def c_resampy():
+    import resampy
+    win, prec, rolloff = resampy.filters.get_filter("kaiser_best")
+    print("   resampy", resampy.__version__, "filter len", len(win))
+
+def c_onnx():
+    import onnxruntime
+    print("   onnxruntime", onnxruntime.__version__, onnxruntime.get_available_providers())
+
+def mk_text(lang, txt):
+    def f():
+        from text.cleaner import clean_text
+        phones, word2ph, norm = clean_text(txt, lang, "v2")
+        assert len(phones) > 0, "空音素"
+        assert norm.strip(), "空归一化文本"
+        print("  ", lang, len(phones), "phones w2p", len(word2ph), "|", norm)
+    return f
+
+def c_seg():
+    from text.LangSegmenter import LangSegmenter
+    segs = LangSegmenter.getTexts("你好，hello。")
+    assert segs, "返回空"
+    print("  ", segs)
+
+run("resampy 滤波器表", c_resampy)
+run("onnxruntime (中文 G2PW 依赖)", c_onnx)
+run("中文 G2P", mk_text("zh", "你好，今天也要一起练习。"))
+run("日文 G2P", mk_text("ja", "こんにちは、今日も一緒に練習しましょう。"))
+run("英文 G2P", mk_text("en", "Hello, let us practise together today."))
+run("语种检测 LangSegmenter", c_seg)
+
+if fails:
+    raise SystemExit("自检失败 %d 项: %s" % (len(fails), fails))
+print("ALL CHECKS OK  首次朗读路径全通")
 PY
 
 # ---------- FC 适配补丁（构建期就应用，失败立刻暴露）----------
