@@ -28,6 +28,7 @@ ARG HF_FALLBACK=https://hf-mirror.com
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PYTHONPATH=/app/GPT-SoVITS \
+    MPLBACKEND=Agg \
     PIP_INDEX_URL=${PIP_INDEX} \
     PIP_TRUSTED_HOST=${PIP_HOST} \
     PIP_DEFAULT_TIMEOUT=120 \
@@ -76,12 +77,18 @@ RUN printf 'torch==2.5.1\ntorchaudio==2.5.1\ntorchvision==0.20.1\n' > /tmp/const
 #           韩语粤语包（体积小，避免 ImportError）
 # 同时删掉 requirements 首行的 --no-binary=opencc：那行会强制 opencc 源码编译
 # （CMake + C++，慢且易断），x86_64 上有现成 manylinux wheel。
+#
+# matplotlib 必须显式装回来：上游 requirements 里没有它，之前是作为 gradio /
+# funasr 的传递依赖顺带装上的。AR/modules/lr_schedulers.py 顶层 `from matplotlib
+# import pyplot`，缺了它容器启动即 ModuleNotFoundError: No module named 'matplotlib'。
 RUN sed -i '/^--no-binary/d' requirements.txt && \
     grep -viE '^(funasr|modelscope|ctranslate2|av|gradio|tensorboard|onnxruntime)' \
       requirements.txt > /tmp/req.txt && \
     echo "---- 裁剪后的依赖清单 ----" && cat /tmp/req.txt && \
     python -m pip install --no-cache-dir --progress-bar off \
       -c /tmp/constraints.txt -r /tmp/req.txt && \
+    python -m pip install --no-cache-dir --progress-bar off \
+      -c /tmp/constraints.txt matplotlib && \
     rm -f /tmp/req.txt
 
 # ---------- 下载预训练模型 ----------
@@ -112,6 +119,18 @@ RUN set -eu; \
     dl "$PT/open_jtalk_dic_utf_8-1.11.tar.gz" /tmp/oj.tar.gz; \
     tar -xzf /tmp/oj.tar.gz -C "$OJ"; rm -f /tmp/oj.tar.gz; \
     echo "---- 模型目录 ----" && ls -1 pretrained_models || true
+
+# ---------- 导入自检（构建期拦住「构建成功但一启动就崩」）----------
+# 之前踩过：镜像构建成功、FC 冷启动才报 ModuleNotFoundError: matplotlib。
+# 这里在构建阶段就把 TTS 的完整 import 链跑一遍（正是 api_v2.py 第 154 行
+# 触发崩溃的那条），缺包立刻失败，不用等 20 分钟构建 + 部署 + 冷启动。
+# 注意：不要 import api_v2 —— 它在模块层就会 TTS_Config/TTS 初始化，属于运行期行为。
+RUN cd /app/GPT-SoVITS && python -c "\
+import GPT_SoVITS.TTS_infer_pack.TTS as _t; \
+import GPT_SoVITS.text.cleaner as _c; \
+from AR.models.t2s_lightning_module import Text2SemanticLightningModule as _m; \
+import matplotlib; \
+print('IMPORT OK  TTS / cleaner / t2s 全部可导入，matplotlib', matplotlib.__version__)"
 
 # ---------- FC 适配补丁（构建期就应用，失败立刻暴露）----------
 # patch_api.py 做的事：
