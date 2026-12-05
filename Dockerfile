@@ -110,7 +110,8 @@ RUN set -eu; \
     PT="XXXXRT/GPT-SoVITS-Pretrained/resolve/main"; \
     dl "$PT/pretrained_models.zip" /tmp/pm.zip; \
     unzip -q -o /tmp/pm.zip -d /app/GPT-SoVITS; rm -f /tmp/pm.zip; \
-    ln -sfn /app/GPT-SoVITS/pretrained_models /app/GPT-SoVITS/GPT_SoVITS/pretrained_models; \
+    rm -rf /app/GPT-SoVITS/GPT_SoVITS/pretrained_models && \
+    ln -s /app/GPT-SoVITS/pretrained_models /app/GPT-SoVITS/GPT_SoVITS/pretrained_models; \
     dl "$PT/G2PWModel.zip" /tmp/g2.zip; \
     unzip -q -o /tmp/g2.zip -d /app/GPT-SoVITS/text; rm -f /tmp/g2.zip; \
     NLTK="$(python -c 'import sys;print(sys.prefix)')"; \
