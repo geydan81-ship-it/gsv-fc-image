@@ -110,6 +110,7 @@ RUN set -eu; \
     PT="XXXXRT/GPT-SoVITS-Pretrained/resolve/main"; \
     dl "$PT/pretrained_models.zip" /tmp/pm.zip; \
     unzip -q -o /tmp/pm.zip -d /app/GPT-SoVITS; rm -f /tmp/pm.zip; \
+    ln -sfn /app/GPT-SoVITS/pretrained_models /app/GPT-SoVITS/GPT_SoVITS/pretrained_models; \
     dl "$PT/G2PWModel.zip" /tmp/g2.zip; \
     unzip -q -o /tmp/g2.zip -d /app/GPT-SoVITS/text; rm -f /tmp/g2.zip; \
     NLTK="$(python -c 'import sys;print(sys.prefix)')"; \
@@ -134,7 +135,12 @@ RUN set -eu; \
 # BigVGAN / text 都在它下面，而不是仓库根目录）。
 # 少加第二条路径 → 自检会误报 "No module named 'AR'"，那是假警报。
 # 另外不要 import api_v2 做自检：它在模块层就会 TTS_Config/TTS 初始化。
-RUN cd /app/GPT-SoVITS && python -c "import os,sys; now=os.getcwd(); sys.path.append(now); sys.path.append(now+'/GPT_SoVITS'); import GPT_SoVITS.TTS_infer_pack.TTS as _t; import GPT_SoVITS.text.cleaner as _c; import matplotlib; print('IMPORT OK  TTS / cleaner 可导入，matplotlib', matplotlib.__version__)"
+RUN cd /app/GPT-SoVITS && python -c "import os,sys; now=os.getcwd(); sys.path.append(now); sys.path.append(now+'/GPT_SoVITS'); import GPT_SoVITS.TTS_infer_pack.TTS as _t; import GPT_SoVITS.text.cleaner as _c; import matplotlib; print('IMPORT OK  TTS / cleaner 可导入，matplotlib', matplotlib.__version__)" && \
+    echo "---- 校验默认权重路径（api_v2.py 从 cwd 下按 GPT_SoVITS/pretrained_models/... 找）----" && \
+    test -f "GPT_SoVITS/pretrained_models/gsv-v2final-pretrained/s1bert25hz-5kh-longer-epoch=12-step=369668.ckpt" && \
+    test -f "GPT_SoVITS/pretrained_models/gsv-v2final-pretrained/s2G2333k.pth" && \
+    test -d "GPT_SoVITS/pretrained_models/chinese-roberta-wwm-ext-large" && \
+    echo "DEFAULT WEIGHTS OK  默认权重路径齐全"
 
 # ---------- FC 适配补丁（构建期就应用，失败立刻暴露）----------
 # patch_api.py 做的事：
