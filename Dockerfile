@@ -244,6 +244,7 @@ PY
 #   3. 权重方法名用上游真实的 init_t2s_weights / init_vits_weights
 COPY patch_api.py /app/patch_api.py
 COPY start.sh /app/start.sh
+COPY fc_diag.py /app/fc_diag.py
 RUN chmod +x /app/start.sh && \
     python /app/patch_api.py && \
     grep -c "__FC_PATCH__" api_v2.py && \
