@@ -207,9 +207,15 @@ def mk_text(lang, txt):
     def f():
         from text.cleaner import clean_text
         phones, word2ph, norm = clean_text(txt, lang, "v2")
-        assert len(phones) > 0, "空音素"
-        assert norm.strip(), "空归一化文本"
-        print("  ", lang, len(phones), "phones w2p", len(word2ph), "|", norm)
+        assert phones and len(phones) > 0, "空音素"
+        assert norm and norm.strip(), "空归一化文本"
+        # 注意：上游 text/cleaner.py 里只有 zh / yue 会生成 word2ph，
+        # ja / en 走 else 分支，word2ph 恒为 None。这是正常返回值，
+        # 不能对它取 len（build #10 就是被这个假警报拦下的）。
+        if word2ph is not None:
+            assert len(word2ph) == len(norm), "word2ph 与文本长度不一致"
+        print("  ", lang, len(phones), "phones  w2p=",
+              "None" if word2ph is None else len(word2ph), "|", norm)
     return f
 
 def c_seg():
