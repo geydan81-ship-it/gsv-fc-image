@@ -8,7 +8,13 @@
 #   ACR_USERNAME = ACR 控制台「访问凭证」页面显示的用户名
 #   ACR_PASSWORD = 该页面设置的「固定密码」
 #
-# 触发方式：Actions 页面点 "Run workflow"，或往 main 分支提交 gsv_server/ 下的文件
+# 触发方式：Actions 页面点 "Run workflow"，或往 main 分支提交 Dockerfile / 本文件
+#
+# 【为什么不用 docker/build-push-action】
+# 那个 action 把构建日志吞在自己的 step 里，一旦失败，只有登录 GitHub 才能在网页上
+# 翻日志；校园网环境下日志页动不动 ERR_CONNECTION_RESET，等于彻底看不到报错。
+# 这里改成直接调 `docker buildx build` 并把输出 tee 到文件，失败时把日志尾部
+# 推到仓库根目录的 _ci_last_error.txt（公开仓库匿名可读），这样用 API 就能看报错。
 # ============================================================
 name: build-gsv-image
 
@@ -25,9 +31,15 @@ on:
       - 'gsv_server/**'
       - '.github/workflows/build-image.yml'
 
+# 失败时要往仓库写 _ci_last_error.txt，需要写权限
+permissions:
+  contents: write
+
 env:
   REGISTRY: crpi-vzuhwcn03kgvzsyw.cn-hangzhou.personal.cr.aliyuncs.com
   IMAGE: geydan81/gsv-v2proplus
+  # 双保险：即使命令行参数哪天失效，也强制不生成 attestation
+  BUILDX_NO_DEFAULT_ATTESTATIONS: "1"
 
 jobs:
   build:
@@ -69,33 +81,45 @@ jobs:
           password: ${{ secrets.ACR_PASSWORD }}
 
       - name: Build and push
-        id: build
-        uses: docker/build-push-action@v6
-        env:
-          # 双保险：即使上面的 provenance/sbom 参数哪天失效，也强制不生成 attestation
-          BUILDX_NO_DEFAULT_ATTESTATIONS: "1"
-        with:
-          context: ${{ steps.ctx.outputs.dir }}
-          file: ${{ steps.ctx.outputs.dir }}/Dockerfile
-          platforms: linux/amd64
-          push: true
-          # 【必须关闭】阿里云 ACR 个人版不支持 OCI 1.1 的 attestation 清单。
-          # buildx 默认会附带 provenance（构建溯源证明），它用 OCI Artifact 承载，
-          # 其 config 是 application/vnd.oci.empty.v1+json，ACR 直接拒收，报：
-          #   denied: unknown manifest class for application/vnd.oci.empty.v1+json
-          # 现象极具迷惑性：镜像层全部推送成功，只在最后写 manifest 那一下失败。
-          provenance: false
-          sbom: false
-          tags: |
-            ${{ env.REGISTRY }}/${{ env.IMAGE }}:latest
-            ${{ env.REGISTRY }}/${{ env.IMAGE }}:${{ github.run_number }}
-          # 用 GitHub 自带缓存，改一行重建时不必从 pip 装起
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+        run: |
+          set -o pipefail
+          CTX="${{ steps.ctx.outputs.dir }}"
+          docker buildx build \
+            --progress=plain \
+            --platform linux/amd64 \
+            --push \
+            --provenance=false \
+            --sbom=false \
+            -t "${REGISTRY}/${IMAGE}:latest" \
+            -t "${REGISTRY}/${IMAGE}:${GITHUB_RUN_NUMBER}" \
+            --cache-from type=gha \
+            --cache-to type=gha,mode=max \
+            -f "${CTX}/Dockerfile" \
+            "${CTX}" 2>&1 | tee /tmp/build.log
+
+      # 只有失败时才跑：把日志尾部推到仓库，绕过「GitHub 日志页打不开」
+      - name: Publish failure log
+        if: failure()
+        run: |
+          if [ -f /tmp/build.log ]; then
+            tail -c 180000 /tmp/build.log > _ci_last_error.txt
+            {
+              echo "# build #${GITHUB_RUN_NUMBER} FAILED"
+              echo "# commit ${GITHUB_SHA}"
+              echo "# tail of build log (last 180KB)"
+            } >> _ci_last_error.txt
+          else
+            echo "build.log 不存在（失败发生在 docker buildx 之前）" > _ci_last_error.txt
+          fi
+          git config user.name  "ci-bot"
+          git config user.email "ci-bot@users.noreply.github.com"
+          git add -f _ci_last_error.txt
+          git commit -m "ci: build #${GITHUB_RUN_NUMBER} failure log [skip ci]" || true
+          git push || (git pull --rebase --autostash && git push) || true
 
       - name: Summary
+        if: success()
         run: |
-          echo "镜像已推送：" 
-          echo "  ${{ env.REGISTRY }}/${{ env.IMAGE }}:latest"
-          echo "  ${{ env.REGISTRY }}/${{ env.IMAGE }}:${{ github.run_number }}"
-          echo "digest: ${{ steps.build.outputs.digest }}"
+          echo "镜像已推送："
+          echo "  ${REGISTRY}/${IMAGE}:latest"
+          echo "  ${REGISTRY}/${IMAGE}:${GITHUB_RUN_NUMBER}"
